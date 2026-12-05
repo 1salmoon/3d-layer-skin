@@ -1,0 +1,93 @@
+name: build-from-zip
+
+# Taruh file ini di repo: .github/workflows/build-from-zip.yml
+# Upload zip source (mis. 3DSkinLayers_1.2.0_4dskin_patch_src.zip) ke repo di folder mana saja.
+# Workflow unzip sendiri, cari root proyek (yang punya CMakeLists.txt + tools/build.py), lalu build.
+# Opsional: taruh libpreloader.so di mana saja di repo untuk link ke runtime launcher.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev unzip
+          python3 -m pip install --user pyelftools==0.33
+
+      - name: Install NDK r28c
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r28c-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r28c" >> "$GITHUB_ENV"
+
+      - name: Unzip dan cari root proyek
+        run: |
+          set -e
+          WORK="$RUNNER_TEMP/work"
+          mkdir -p "$WORK"
+
+          # 1. Unzip semua zip source di repo (zip terbaru dulu; abaikan folder .git dan .github)
+          mapfile -t ZIPS < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' \
+            -not -path '*/.git/*' -not -path '*/.github/*' -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+          i=0
+          for z in "${ZIPS[@]}"; do
+            i=$((i+1))
+            echo "unzip [$i]: $z"
+            mkdir -p "$WORK/z$i"
+            unzip -q -o "$z" -d "$WORK/z$i" || true
+          done
+
+          # 2. Cari root proyek: folder dengan CMakeLists.txt + tools/build.py + manifest.json.
+          #    Cari di hasil unzip dulu, kalau tidak ada cari di repo (source sudah di-extract).
+          find_root() {
+            find "$1" -type f -name build.py -path '*/tools/build.py' 2>/dev/null | while read -r f; do
+              d="$(dirname "$(dirname "$f")")"
+              if [ -f "$d/CMakeLists.txt" ] && [ -f "$d/manifest.json" ]; then echo "$d"; fi
+            done | head -n 1
+          }
+          ROOT="$(find_root "$WORK")"
+          if [ -z "$ROOT" ]; then ROOT="$(find_root "$GITHUB_WORKSPACE")"; fi
+          if [ -z "$ROOT" ]; then
+            echo "::error::Root proyek tidak ketemu (butuh CMakeLists.txt + tools/build.py + manifest.json)"
+            find "$WORK" "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git/*' | head -100
+            exit 1
+          fi
+          echo "ROOT proyek: $ROOT"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+          # 3. Cari libpreloader.so opsional
+          PL="$(find "$GITHUB_WORKSPACE" -type f -name libpreloader.so -not -path '*/.git/*' | head -n 1)"
+          if [ -n "$PL" ]; then echo "libpreloader: $PL"; echo "PRELOADER_LIB=$PL" >> "$GITHUB_ENV"; fi
+
+      - name: Build (host tests + arm64-v8a)
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          EXTRA=""
+          if [ -n "$PRELOADER_LIB" ]; then EXTRA="--preloader-lib $PRELOADER_LIB"; fi
+          python3 tools/build.py --ndk "$ANDROID_NDK_HOME" $EXTRA
+
+      - name: Package
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: python3 tools/package.py
+
+      - name: Verify
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: python3 tools/verify_release.py
+
+      - name: Kumpulkan hasil
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp -v "$PROJECT_ROOT"/release/* "$GITHUB_WORKSPACE/out/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3DSkinLayers-release
+          path: out/*
+          if-no-files-found: error
